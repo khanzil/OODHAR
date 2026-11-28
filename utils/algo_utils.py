@@ -1691,7 +1691,7 @@ class CFSM(Algorithm):
         self.lambd_cross_class = cfgs['CFSM']['lambd_cross_class']
         self.lambd_mixup = cfgs['CFSM']['lambd_mixup']
         self.lambd_cross_sample = cfgs['CFSM']['lambd_cross_sample']
-        self.iter = cfgs['CFSM']['iter']
+        self.iter = cfgs['CFSM']['iter'] * cfgs['num_steps']
 
         self.mixup_use_onehot = cfgs['CFSM']['mixup_use_onehot']
 
@@ -1745,6 +1745,16 @@ class CFSM(Algorithm):
             self.d_classifier.cuda()
             self.ClassPrototype.cuda()
 
+        # --- EMA state for cross_class_loss ---
+        C, ND, dim = self.n_classes, self.n_train_domains, self.featurizer.n_outputs
+        device = torch.device("cuda" if self.cuda else "cpu")
+        self.ema_m = 0.9
+        self.use_stale_cells = True
+        self.mu_ema = torch.zeros(ND, C, dim, device=device)
+        self.seen = torch.zeros(ND, C, dtype=torch.bool, device=device)
+        self.dom_pairs = torch.triu(torch.ones(ND, ND, dtype=torch.bool, device=device), 1)
+        self.cls_pairs = ~torch.eye(C, dtype=torch.bool, device=device)
+
     def orth_loss(self):
         product = torch.inner(self.CateRelated[1].weight, self.EnvRelated[1].weight)
         return (product ** 2).mean()
@@ -1789,38 +1799,76 @@ class CFSM(Algorithm):
 
         return nn.functional.mse_loss(pred_mixed, ground_truth.float())
 
+    def _class_means(self, z, all_y, all_d, update_ema=True):
+        """z: already L2-normalized (N, dim). all_d must be 0..n_train_domains-1."""
+        C, ND, dim = self.n_classes, self.n_train_domains, z.shape[1]
 
-    def cross_class_loss(self, z_cate, all_y, all_d):
-        z = nn.functional.normalize(z_cate, p=2, dim=1)
-        C = self.n_classes
-        ND = self.n_train_domains
-        dim = z.shape[1]
-
-        # per-(domain, class) means: mu[i, c]
         idx = all_d * C + all_y
         sums = z.new_zeros(ND * C, dim).index_add_(0, idx, z)
         cnts = torch.bincount(idx, minlength=ND * C).to(z.dtype)
         present = (cnts > 0).view(ND, C)
-        mu = (sums / cnts.clamp(min=1).unsqueeze(1)).view(ND, C, dim)
-        W = self.classifier[-1].weight
+        mu_b = (sums / cnts.clamp(min=1).unsqueeze(1)).view(ND, C, dim)
 
-        # projected class gaps per domain: s[i, c, k] = D_i^{ck} . v^{ck}
+        ema = self.mu_ema.to(z.dtype)
+        blend = (present & self.seen).unsqueeze(-1)
+        only_b = (present & ~self.seen).unsqueeze(-1)
+        mu = torch.where(blend, self.ema_m * ema + (1 - self.ema_m) * mu_b,
+             torch.where(only_b, mu_b, ema))
+        valid = (present | self.seen) if self.use_stale_cells else present
 
-        # M[i, a, b] = w^a . mu[i, b]
-        M = torch.einsum("ad,ibd->iab", W, mu)                    # (ND, C, C)
-        # s[i, c, k] = w^c . (mu[i,c] - mu[i,k]) = D_i^{ck} . w^c
-        s = M.diagonal(dim1=1, dim2=2).unsqueeze(2) - M           # (ND, C, C)
+        if update_ema:
+            with torch.no_grad():
+                self.mu_ema.copy_(torch.where(present.unsqueeze(-1), mu.detach(), ema))
+                self.seen |= present
+        return mu, valid
 
-        valid = present[:, :, None] & present[:, None, :]         # both classes in domain i
-        diff = s[:, None] - s[None, :]                            # (ND, ND, C, C)
-        mask = valid[:, None] & valid[None, :]
-        mask &= torch.triu(torch.ones(ND, ND, dtype=torch.bool, device=z.device), 1)[:, :, None, None]
-        mask &= ~torch.eye(C, dtype=torch.bool, device=z.device)[None, None]
+    def cross_class_loss(self, z_cate, all_y, all_d, update_ema=True):
+        z = nn.functional.normalize(z_cate, p=2, dim=1)
+        mu, valid = self._class_means(z, all_y, all_d, update_ema)
 
-        if not mask.any():                                        # e.g. only one domain present
+        W = nn.functional.normalize(self.classifier[-1].weight, p=2, dim=1)
+
+        M = torch.einsum("ad,ibd->iab", W, mu)                   # M[i,a,b] = w^a . mu_i^b
+        s = M.diagonal(dim1=1, dim2=2).unsqueeze(2) - M          # s[i,c,k] = D_i^{ck} . w^c
+        v = valid[:, :, None] & valid[:, None, :]
+
+        diff = s[:, None] - s[None, :]                           # (ND, ND, C, C)
+        mask = (v[:, None] & v[None, :]) \
+               & self.dom_pairs[:, :, None, None] & self.cls_pairs[None, None]
+        if not mask.any():
             return z.new_zeros(())
-        d = diff[mask]
-        return d.pow(2).mean()
+        return diff[mask].pow(2).mean()
+
+        # z = nn.functional.normalize(z_cate, p=2, dim=1)
+        # C = self.n_classes
+        # ND = self.n_train_domains
+        # dim = z.shape[1]
+
+        # # per-(domain, class) means: mu[i, c]
+        # idx = all_d * C + all_y
+        # sums = z.new_zeros(ND * C, dim).index_add_(0, idx, z)
+        # cnts = torch.bincount(idx, minlength=ND * C).to(z.dtype)
+        # present = (cnts > 0).view(ND, C)
+        # mu = (sums / cnts.clamp(min=1).unsqueeze(1)).view(ND, C, dim)
+        # W = nn.functional.normalize(self.ClassPrototype(self.classifier[-1].weight), p=2, dim=1)
+
+        # # projected class gaps per domain: s[i, c, k] = D_i^{ck} . v^{ck}
+
+        # # M[i, a, b] = w^a . mu[i, b]
+        # M = torch.einsum("ad,ibd->iab", W, mu)                    # (ND, C, C)
+        # # s[i, c, k] = w^c . (mu[i,c] - mu[i,k]) = D_i^{ck} . w^c
+        # s = M.diagonal(dim1=1, dim2=2).unsqueeze(2) - M           # (ND, C, C)
+
+        # valid = present[:, :, None] & present[:, None, :]         # both classes in domain i
+        # diff = s[:, None] - s[None, :]                            # (ND, ND, C, C)
+        # mask = valid[:, None] & valid[None, :]
+        # mask &= torch.triu(torch.ones(ND, ND, dtype=torch.bool, device=z.device), 1)[:, :, None, None]
+        # mask &= ~torch.eye(C, dtype=torch.bool, device=z.device)[None, None]
+
+        # if not mask.any():                                        # e.g. only one domain present
+        #     return z.new_zeros(())
+        # d = diff[mask]
+        # return d.pow(2).mean()
 
     #     z = nn.functional.normalize(z_cate, p=2, dim=1)
     #     _, d_idx = torch.unique(all_d, return_inverse=True)
