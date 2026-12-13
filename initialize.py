@@ -16,7 +16,7 @@ def init_loader(cfgs, args):
                                       args.search,
                                       cfgs['algorithm'],
                                       cfgs['featurizer'])
-    
+
         if args.cuda:
             torch.cuda.manual_seed_all(args.search)
         torch.manual_seed(args.search)

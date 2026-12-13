@@ -1826,7 +1826,9 @@ class CFSM(Algorithm):
         z = nn.functional.normalize(z_cate, p=2, dim=1)
         mu, valid = self._class_means(z, all_y, all_d, update_ema)
 
-        W = nn.functional.normalize(self.ClassPrototype(self.classifier[-1].weight), p=2, dim=1)
+        # W = nn.functional.normalize(self.ClassPrototype(self.classifier[-1].weight), p=2, dim=1)
+        W = nn.functional.normalize(self.classifier[-1].weight, p=2, dim=1)
+
 
         M = torch.einsum("ad,ibd->iab", W, mu)                   # M[i,a,b] = w^a . mu_i^b
         s = M.diagonal(dim1=1, dim2=2).unsqueeze(2) - M          # s[i,c,k] = D_i^{ck} . w^c
